@@ -898,6 +898,296 @@ func TestPoolResetDestroysCheckedOutResourcesOnReturn(t *testing.T) {
 	})
 }
 
+func TestNewPoolValidatesIdleAndLifetimeConfig(t *testing.T) {
+	constructor, _ := createConstructor()
+
+	pool, err := puddle.NewPool(&puddle.Config[int]{Constructor: constructor, Destructor: stubDestructor, MaxSize: 10, MinIdle: -1})
+	assert.Nil(t, pool)
+	assert.Error(t, err)
+
+	pool, err = puddle.NewPool(&puddle.Config[int]{Constructor: constructor, Destructor: stubDestructor, MaxSize: 10, MinIdle: 11})
+	assert.Nil(t, pool)
+	assert.Error(t, err)
+
+	pool, err = puddle.NewPool(&puddle.Config[int]{Constructor: constructor, Destructor: stubDestructor, MaxSize: 10, MaxIdleTime: -time.Second})
+	assert.Nil(t, pool)
+	assert.Error(t, err)
+
+	pool, err = puddle.NewPool(&puddle.Config[int]{Constructor: constructor, Destructor: stubDestructor, MaxSize: 10, MaxLifetime: -time.Second})
+	assert.Nil(t, pool)
+	assert.Error(t, err)
+}
+
+func TestPoolMaxIdleTimeDestroysIdleResources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		constructor, createCounter := createConstructor()
+
+		var destructorCalls Counter
+		destructor := func(int) {
+			destructorCalls.Next()
+		}
+
+		p, err := puddle.NewPool(&puddle.Config[int]{
+			Constructor: constructor,
+			Destructor:  destructor,
+			MaxSize:     10,
+			MaxIdleTime: 10 * time.Minute,
+		})
+		require.NoError(t, err)
+
+		resources := make([]*puddle.Resource[int], 4)
+		for i := range resources {
+			resources[i], err = p.Acquire(context.Background())
+			require.NoError(t, err)
+		}
+		for _, res := range resources {
+			res.Release()
+		}
+		require.EqualValues(t, 4, p.Stat().IdleResources())
+
+		// Let the resources sit idle past MaxIdleTime. The background
+		// maintenance must destroy them via the pool destructor.
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+
+		require.EqualValues(t, 0, p.Stat().IdleResources())
+		require.EqualValues(t, 0, p.Stat().TotalResources())
+		require.Equal(t, len(resources), destructorCalls.Value())
+
+		// The expired resources must not be handed out again. Acquiring
+		// constructs a fresh resource.
+		res, err := p.Acquire(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, createCounter.Value(), res.Value())
+		require.Greater(t, res.Value(), 4)
+		res.Release()
+
+		p.Close()
+	})
+}
+
+func TestPoolAcquireDoesNotReturnExpiredIdleResource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		constructor, createCounter := createConstructor()
+
+		var destructorCalls Counter
+		destructor := func(int) {
+			destructorCalls.Next()
+		}
+
+		p, err := puddle.NewPool(&puddle.Config[int]{
+			Constructor: constructor,
+			Destructor:  destructor,
+			MaxSize:     10,
+			MaxIdleTime: 10 * time.Minute,
+		})
+		require.NoError(t, err)
+
+		res, err := p.Acquire(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, 1, res.Value())
+
+		// Hold the resource past MaxIdleTime, then release it. The idle
+		// clock starts at the release. Release between maintenance ticks
+		// so the resource expires between ticks as well.
+		time.Sleep(11*time.Minute + 30*time.Second)
+		res.Release()
+
+		// Wait until the released resource has been idle past MaxIdleTime,
+		// but not long enough for the next maintenance run to reap it.
+		time.Sleep(10 * time.Minute)
+
+		// Acquire must destroy the expired idle resource instead of
+		// returning it, and construct a fresh one.
+		res, err = p.Acquire(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, 2, res.Value())
+		require.Equal(t, 2, createCounter.Value())
+		res.Release()
+
+		synctest.Wait()
+		require.Equal(t, 1, destructorCalls.Value())
+
+		p.Close()
+	})
+}
+
+func TestPoolMaxLifetimeDestroysIdleResources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		constructor, _ := createConstructor()
+
+		var destructorCalls Counter
+		destructor := func(int) {
+			destructorCalls.Next()
+		}
+
+		p, err := puddle.NewPool(&puddle.Config[int]{
+			Constructor: constructor,
+			Destructor:  destructor,
+			MaxSize:     10,
+			MaxLifetime: 10 * time.Minute,
+		})
+		require.NoError(t, err)
+
+		resources := make([]*puddle.Resource[int], 2)
+		for i := range resources {
+			resources[i], err = p.Acquire(context.Background())
+			require.NoError(t, err)
+		}
+		for _, res := range resources {
+			res.Release()
+		}
+
+		// Use one resource again shortly before the lifetime expires. The
+		// lifetime is measured from creation, so recent use does not save
+		// it.
+		time.Sleep(9 * time.Minute)
+		res, err := p.Acquire(context.Background())
+		require.NoError(t, err)
+		res.Release()
+
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+
+		require.EqualValues(t, 0, p.Stat().IdleResources())
+		require.Equal(t, len(resources), destructorCalls.Value())
+
+		p.Close()
+	})
+}
+
+func TestPoolMinIdleLimitsIdleDestruction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		constructor, _ := createConstructor()
+
+		var destructorCalls Counter
+		destructor := func(int) {
+			destructorCalls.Next()
+		}
+
+		p, err := puddle.NewPool(&puddle.Config[int]{
+			Constructor: constructor,
+			Destructor:  destructor,
+			MaxSize:     10,
+			MaxIdleTime: 10 * time.Minute,
+			MinIdle:     2,
+		})
+		require.NoError(t, err)
+
+		// The pool warms MinIdle resources in the background.
+		synctest.Wait()
+		require.EqualValues(t, 2, p.Stat().IdleResources())
+
+		resources := make([]*puddle.Resource[int], 4)
+		for i := range resources {
+			resources[i], err = p.Acquire(context.Background())
+			require.NoError(t, err)
+		}
+		for _, res := range resources {
+			res.Release()
+		}
+		require.EqualValues(t, 4, p.Stat().IdleResources())
+
+		// All four resources expire, but the idle count must not drop
+		// below MinIdle.
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+
+		require.EqualValues(t, 2, p.Stat().IdleResources())
+		require.Equal(t, 2, destructorCalls.Value())
+
+		p.Close()
+	})
+}
+
+func TestMaintenanceInterval(t *testing.T) {
+	require.Equal(t, time.Minute, puddle.MaintenanceInterval(0, 0))
+	require.Equal(t, time.Minute, puddle.MaintenanceInterval(10*time.Minute, 0))
+	require.Equal(t, time.Minute, puddle.MaintenanceInterval(0, 10*time.Minute))
+	require.Equal(t, 45*time.Second, puddle.MaintenanceInterval(90*time.Second, 0))
+	require.Equal(t, 20*time.Second, puddle.MaintenanceInterval(0, 40*time.Second))
+	require.Equal(t, 15*time.Second, puddle.MaintenanceInterval(10*time.Minute, 30*time.Second))
+	require.Equal(t, time.Millisecond, puddle.MaintenanceInterval(time.Millisecond, 0))
+}
+
+func TestPoolMinIdleReplenishesDestroyedResources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		constructor, createCounter := createConstructor()
+
+		var destructorCalls Counter
+		destructor := func(int) {
+			destructorCalls.Next()
+		}
+
+		p, err := puddle.NewPool(&puddle.Config[int]{
+			Constructor: constructor,
+			Destructor:  destructor,
+			MaxSize:     10,
+			MinIdle:     3,
+		})
+		require.NoError(t, err)
+
+		// The pool warms MinIdle resources without any acquire.
+		synctest.Wait()
+		require.EqualValues(t, 3, p.Stat().IdleResources())
+		require.Equal(t, 3, createCounter.Value())
+
+		// Destroying an acquired resource drops the idle count below
+		// MinIdle once returned capacity is gone; the pool constructs a
+		// replacement in the background.
+		res, err := p.Acquire(context.Background())
+		require.NoError(t, err)
+		res.Destroy()
+
+		// Let the background maintenance run.
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+
+		require.EqualValues(t, 3, p.Stat().IdleResources())
+		require.Equal(t, 4, createCounter.Value())
+		require.Equal(t, 1, destructorCalls.Value())
+
+		p.Close()
+	})
+}
+
+func TestPoolMinIdleDoesNotExceedCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		constructor, createCounter := createConstructor()
+
+		p, err := puddle.NewPool(&puddle.Config[int]{
+			Constructor: constructor,
+			Destructor:  stubDestructor,
+			MaxSize:     2,
+			MinIdle:     2,
+		})
+		require.NoError(t, err)
+
+		synctest.Wait()
+		require.EqualValues(t, 2, p.Stat().IdleResources())
+
+		// With every resource checked out, the background replenish cannot
+		// construct replacements and waits for capacity.
+		resources := make([]*puddle.Resource[int], 2)
+		for i := range resources {
+			resources[i], err = p.Acquire(context.Background())
+			require.NoError(t, err)
+		}
+
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 0, p.Stat().IdleResources())
+		require.Equal(t, 2, createCounter.Value())
+
+		for _, res := range resources {
+			res.Release()
+		}
+		require.EqualValues(t, 2, p.Stat().IdleResources())
+
+		p.Close()
+	})
+}
+
 func TestPoolStatResources(t *testing.T) {
 	startWaitChan := make(chan struct{})
 	waitingChan := make(chan struct{})

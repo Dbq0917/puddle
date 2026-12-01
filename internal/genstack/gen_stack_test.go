@@ -89,6 +89,43 @@ func TestGenStack_MuptiGen(t *testing.T) {
 	requirePopEmpty(t, s)
 }
 
+func TestGenStack_RemoveIf(t *testing.T) {
+	r := require.New(t)
+	s := NewGenStack[int]()
+
+	s.Push(10)
+	s.Push(11)
+	s.Push(12)
+	s.NextGen()
+	s.Push(13)
+	s.Push(14)
+	s.NextGen()
+	s.Push(15)
+	s.Push(16)
+
+	s.RemoveIf(func(v int) bool { return v%2 == 0 })
+	r.Equal(3, s.Len())
+
+	requirePop(t, s, 11)
+	requirePop(t, s, 13)
+	requirePop(t, s, 15)
+	requirePopEmpty(t, s)
+
+	s.Push(1)
+	s.Push(2)
+	s.RemoveIf(func(v int) bool { return true })
+	r.Equal(0, s.Len())
+	requirePopEmpty(t, s)
+
+	// The stack still works after removals.
+	s.Push(3)
+	s.NextGen()
+	s.Push(4)
+	requirePop(t, s, 3)
+	requirePop(t, s, 4)
+	requirePopEmpty(t, s)
+}
+
 // The oracle is a queue of literal generation stacks, independent of the
 // implementation's two-stack representation and generation compaction.
 func FuzzGenStackMatchesGenerations(f *testing.F) {

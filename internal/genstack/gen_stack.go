@@ -1,5 +1,7 @@
 package genstack
 
+import "slices"
+
 // GenStack implements a generational stack.
 //
 // GenStack works as common stack except for the fact that all elements in the
@@ -82,4 +84,15 @@ func (s *GenStack[T]) Len() int {
 	}
 
 	return l
+}
+
+// RemoveIf removes all elements for which pred returns true. The relative
+// order of the remaining elements is preserved, so subsequent Pop calls
+// observe the same sequence as if the removed elements had never been
+// pushed. pred is called on the oldest elements first.
+func (s *GenStack[T]) RemoveIf(pred func(T) bool) {
+	s.old.arr = slices.DeleteFunc(s.old.arr, pred)
+	if s.old != s.new {
+		s.new.arr = slices.DeleteFunc(s.new.arr, pred)
+	}
 }

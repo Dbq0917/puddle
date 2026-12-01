@@ -7,3 +7,5 @@ func (p *Pool[T]) AcquireRaw(ctx context.Context) (*Resource[T], error) {
 }
 
 var AcquireSemAll = acquireSemAll
+
+var MaintenanceInterval = maintenanceInterval

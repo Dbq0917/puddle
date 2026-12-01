@@ -136,6 +136,13 @@ type Pool[T any] struct {
 	constructor Constructor[T]
 	destructor  Destructor[T]
 	maxSize     int32
+	maxIdleTime time.Duration
+	maxLifetime time.Duration
+	minIdle     int32
+
+	// maintenanceStop stops the background maintenance goroutine. It is
+	// nil unless MaxIdleTime, MaxLifetime, or MinIdle is configured.
+	maintenanceStop chan struct{}
 
 	acquireCount         int64
 	acquireDuration      time.Duration
@@ -154,25 +161,83 @@ type Config[T any] struct {
 	Constructor Constructor[T]
 	Destructor  Destructor[T]
 	MaxSize     int32
+
+	// MaxIdleTime is the maximum duration a resource may sit idle in the
+	// pool. Idle resources older than this are destroyed via Destructor.
+	// The idle count is never reduced below MinIdle by this process, and
+	// destroyed resources are replaced in the background as needed to
+	// restore MinIdle. The zero value disables the idle timeout.
+	MaxIdleTime time.Duration
+
+	// MaxLifetime is the maximum duration since a resource was created.
+	// Idle resources older than this are destroyed via Destructor and
+	// replaced in the background as needed to keep MinIdle idle resources.
+	// The zero value disables the lifetime limit.
+	MaxLifetime time.Duration
+
+	// MinIdle is the minimum number of idle resources the pool tries to
+	// maintain. A background goroutine constructs new resources when
+	// expiration or destruction drops the idle count below MinIdle and
+	// capacity allows. The zero value disables background maintenance.
+	MinIdle int32
 }
 
-// NewPool creates a new pool. Returns an error iff MaxSize is less than 1.
+// NewPool creates a new pool. Returns an error if MaxSize is less than 1,
+// MinIdle is negative or greater than MaxSize, or MaxIdleTime or MaxLifetime
+// is negative.
 func NewPool[T any](config *Config[T]) (*Pool[T], error) {
 	if config.MaxSize < 1 {
 		return nil, errors.New("MaxSize must be >= 1")
 	}
+	if config.MinIdle < 0 {
+		return nil, errors.New("MinIdle must be >= 0")
+	}
+	if config.MinIdle > config.MaxSize {
+		return nil, errors.New("MinIdle must be <= MaxSize")
+	}
+	if config.MaxIdleTime < 0 {
+		return nil, errors.New("MaxIdleTime must be >= 0")
+	}
+	if config.MaxLifetime < 0 {
+		return nil, errors.New("MaxLifetime must be >= 0")
+	}
 
 	baseAcquireCtx, cancelBaseAcquireCtx := context.WithCancel(context.Background())
 
-	return &Pool[T]{
+	p := &Pool[T]{
 		acquireSem:           semaphore.NewWeighted(int64(config.MaxSize)),
 		idleResources:        genstack.NewGenStack[*Resource[T]](),
 		maxSize:              config.MaxSize,
+		maxIdleTime:          config.MaxIdleTime,
+		maxLifetime:          config.MaxLifetime,
+		minIdle:              config.MinIdle,
 		constructor:          config.Constructor,
 		destructor:           config.Destructor,
 		baseAcquireCtx:       baseAcquireCtx,
 		cancelBaseAcquireCtx: cancelBaseAcquireCtx,
-	}, nil
+	}
+
+	if config.MaxIdleTime > 0 || config.MaxLifetime > 0 || config.MinIdle > 0 {
+		p.maintenanceStop = make(chan struct{})
+		go p.runMaintenance(maintenanceInterval(config.MaxIdleTime, config.MaxLifetime))
+	}
+
+	return p, nil
+}
+
+// maintenanceInterval returns how often the background maintenance goroutine
+// wakes up to reap expired idle resources and replenish MinIdle.
+func maintenanceInterval(maxIdleTime, maxLifetime time.Duration) time.Duration {
+	interval := time.Minute
+	for _, d := range [...]time.Duration{maxIdleTime, maxLifetime} {
+		if d > 0 && d/2 < interval {
+			interval = d / 2
+		}
+	}
+	if interval < time.Millisecond {
+		interval = time.Millisecond
+	}
+	return interval
 }
 
 // Close destroys all resources in the pool and rejects future Acquire calls.
@@ -188,6 +253,9 @@ func (p *Pool[T]) Close() {
 	}
 	p.closed = true
 	p.cancelBaseAcquireCtx()
+	if p.maintenanceStop != nil {
+		close(p.maintenanceStop)
+	}
 
 	for res, ok := p.idleResources.Pop(); ok; res, ok = p.idleResources.Pop() {
 		p.allResources.remove(res)
@@ -299,15 +367,43 @@ func (p *Pool[T]) Stat() *Stat {
 // some, this method removes it from idle list and returns it. If the idle pool
 // is empty, this method returns nil and doesn't modify the idleResources slice.
 //
+// Expired idle resources are destroyed instead of being returned. Only the
+// resources popped from the top of the idle stack are inspected, so the fast
+// path stays O(1) when no resource has expired.
+//
 // WARNING: Caller of this method must hold the pool mutex!
 func (p *Pool[T]) tryAcquireIdleResource() *Resource[T] {
-	res, ok := p.idleResources.Pop()
-	if !ok {
-		return nil
-	}
+	expirationEnabled := p.maxIdleTime > 0 || p.maxLifetime > 0
+	for {
+		res, ok := p.idleResources.Pop()
+		if !ok {
+			return nil
+		}
 
-	res.status = resourceStatusAcquired
-	return res
+		if !expirationEnabled || !p.resourceExpired(res, nanotime(), time.Now()) {
+			res.status = resourceStatusAcquired
+			return res
+		}
+
+		// The resource expired while idle. The remote may already have
+		// dropped it, so destroy it instead of handing it out.
+		p.allResources.remove(res)
+		go p.destructResourceValue(res.value)
+	}
+}
+
+// resourceExpired reports whether res has been idle longer than maxIdleTime
+// or alive longer than maxLifetime.
+//
+// WARNING: Caller of this method must hold the pool mutex!
+func (p *Pool[T]) resourceExpired(res *Resource[T], nowNano int64, now time.Time) bool {
+	if p.maxIdleTime > 0 && time.Duration(nowNano-res.lastUsedNano) >= p.maxIdleTime {
+		return true
+	}
+	if p.maxLifetime > 0 && now.Sub(res.creationTime) >= p.maxLifetime {
+		return true
+	}
+	return false
 }
 
 // createNewResource creates a new resource and inserts it into list of pool
@@ -692,6 +788,83 @@ func (p *Pool[T]) releaseAcquiredResource(res *Resource[T], lastUsedNano int64) 
 		res.lastUsedNano = lastUsedNano
 		res.status = resourceStatusIdle
 		p.idleResources.Push(res)
+	}
+}
+
+// runMaintenance periodically destroys expired idle resources and constructs
+// replacements to keep minIdle idle resources. It runs until the pool is
+// closed.
+func (p *Pool[T]) runMaintenance(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	p.maintainIdleResources()
+	for {
+		select {
+		case <-p.maintenanceStop:
+			return
+		case <-ticker.C:
+			p.maintainIdleResources()
+		}
+	}
+}
+
+func (p *Pool[T]) maintainIdleResources() {
+	p.reapExpiredIdleResources()
+	p.replenishIdleResources()
+}
+
+// reapExpiredIdleResources destroys idle resources that have been idle longer
+// than maxIdleTime or alive longer than maxLifetime. The idle count is never
+// reduced below minIdle; the longest idle resources are destroyed first.
+func (p *Pool[T]) reapExpiredIdleResources() {
+	if p.maxIdleTime == 0 && p.maxLifetime == 0 {
+		return
+	}
+	nowNano := nanotime()
+	now := time.Now()
+
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
+	// A closed pool has no idle resources, so there is nothing to reap.
+	deletable := p.idleResources.Len() - int(p.minIdle)
+	if deletable <= 0 {
+		return
+	}
+
+	var expired []*Resource[T]
+	p.idleResources.RemoveIf(func(res *Resource[T]) bool {
+		if deletable <= 0 || !p.resourceExpired(res, nowNano, now) {
+			return false
+		}
+		deletable--
+		expired = append(expired, res)
+		return true
+	})
+
+	for _, res := range expired {
+		p.allResources.remove(res)
+		go p.destructResourceValue(res.value)
+	}
+}
+
+// replenishIdleResources constructs new idle resources until the idle count
+// reaches minIdle or capacity runs out.
+func (p *Pool[T]) replenishIdleResources() {
+	for {
+		p.mux.Lock()
+		need := int(p.minIdle) - p.idleResources.Len()
+		p.mux.Unlock()
+		if need <= 0 {
+			return
+		}
+
+		// CreateResource rechecks capacity and closure, so a concurrent
+		// acquire, reset, or close simply stops the replenish loop.
+		if err := p.CreateResource(p.baseAcquireCtx); err != nil {
+			return
+		}
 	}
 }
 

@@ -1,3 +1,12 @@
+# Unreleased
+
+* Add `MaxIdleTime`, `MaxLifetime`, and `MinIdle` to `Config`. Idle resources
+  that have been idle longer than `MaxIdleTime` or alive longer than
+  `MaxLifetime` are destroyed via the pool `Destructor`, without reducing the
+  idle count below `MinIdle`. The pool constructs replacements in the
+  background to maintain `MinIdle` idle resources. `Acquire` and `TryAcquire`
+  never return an expired idle resource.
+
 # 2.2.4 (November 16, 2026)
 
 * Fix: Destroy resources when construction started by CreateResource finishes after Close or Reset.

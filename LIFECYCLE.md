@@ -117,6 +117,30 @@ That resource is destroyed when returned. Reset is not a barrier that cancels
 every operation already in progress. Repeated resets preserve invalidation:
 an old resource must never become current again.
 
+## Expiration and minimum idle
+
+When `MaxIdleTime`, `MaxLifetime`, or `MinIdle` is configured, a background
+maintenance goroutine manages idle resource lifetime. It starts when the pool
+is created and stops when the pool is closed.
+
+- An idle resource that has been unused for at least `MaxIdleTime`, or alive
+  for at least `MaxLifetime`, is expired. Expiration of an idle resource is a
+  destruction reason, not a reset: the rest of the pool is unaffected.
+- Periodic maintenance destroys expired idle resources via the pool
+  destructor, but never reduces the idle count below `MinIdle`; the
+  longest-idle resources are destroyed first.
+- After each maintenance run, and at pool startup, the pool constructs new
+  resources until the idle count reaches `MinIdle` or capacity runs out.
+  Construction follows the same rules as `CreateResource`: a full, reset, or
+  closed pool simply skips the top-up.
+- `Acquire` and `TryAcquire` never hand out an expired idle resource. An
+  expired resource found at the top of the idle stack is destroyed instead,
+  and the acquire proceeds to the next idle resource or to construction. Only
+  popped resources are inspected, so the acquire fast path stays O(1) when
+  nothing has expired.
+- Expiration is timestamp-based. Like statistics durations, it is outside the
+  scope of the TLA+ model.
+
 ## Close
 
 `Close` marks the pool closed under the mutex, cancels the pool's constructor
